@@ -6,10 +6,12 @@
 
 use windows::Win32::Foundation::{CloseHandle, HANDLE, HLOCAL, LocalFree};
 use windows::Win32::Security::Authorization::{
-    ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+    ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, GetSecurityInfo,
+    SDDL_REVISION_1, SE_KERNEL_OBJECT,
 };
 use windows::Win32::Security::{
-    GetTokenInformation, PSECURITY_DESCRIPTOR, TOKEN_QUERY, TOKEN_USER, TokenUser,
+    GetTokenInformation, OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, TOKEN_QUERY,
+    TOKEN_USER, TokenUser,
 };
 use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 use windows::core::{Owned, PCWSTR, PWSTR};
@@ -70,9 +72,44 @@ pub fn token_user_sid(token: HANDLE) -> Option<String> {
     .ok()?;
     // SAFETY: on success buf starts with a TOKEN_USER whose pointers point into buf.
     let user = unsafe { &*buf.as_ptr().cast::<TOKEN_USER>() };
+    // SAFETY: the SID is in buf, which outlives the call.
+    unsafe { sid_text(user.User.Sid) }
+}
+
+/// The account that owns the kernel object `handle` (a pipe), opened with the right to read its
+/// security.
+pub fn owner_sid(handle: HANDLE) -> Option<String> {
+    let mut owner = PSID::default();
+    let mut descriptor = PSECURITY_DESCRIPTOR::default();
+    // SAFETY: the out pointers are valid for the call; a bad handle is an error.
+    unsafe {
+        GetSecurityInfo(
+            handle,
+            SE_KERNEL_OBJECT,
+            OWNER_SECURITY_INFORMATION,
+            Some(&raw mut owner),
+            None,
+            None,
+            None,
+            Some(&raw mut descriptor),
+        )
+    }
+    .ok()
+    .ok()?;
+    // Holds the memory `owner` points into until the end.
+    let _descriptor = SecurityDescriptor(descriptor);
+    // SAFETY: owner is a valid SID in the descriptor above.
+    unsafe { sid_text(owner) }
+}
+
+/// `sid` as text.
+///
+/// # Safety
+/// `sid` points to a valid SID for the length of the call.
+unsafe fn sid_text(sid: PSID) -> Option<String> {
     let mut text = PWSTR::null();
-    // SAFETY: user.User.Sid is a valid SID; text is a valid out pointer.
-    unsafe { ConvertSidToStringSidW(user.User.Sid, &raw mut text) }.ok()?;
+    // SAFETY: the caller vouches for sid; text is a valid out pointer.
+    unsafe { ConvertSidToStringSidW(sid, &raw mut text) }.ok()?;
     // SAFETY: ConvertSidToStringSidW allocated the string for this function; LocalFree'd on drop,
     // after it is copied below.
     let text_memory = unsafe { Owned::new(HLOCAL(text.0.cast())) };

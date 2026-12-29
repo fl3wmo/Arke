@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use arke_indexd::sec::{
-    OwnedHandle, SecurityDescriptor, current_user_sid, is_plain_sid, token_user_sid,
+    OwnedHandle, SecurityDescriptor, current_user_sid, is_plain_sid, owner_sid, token_user_sid,
 };
 use windows::Win32::Foundation::{
     ERROR_FILE_NOT_FOUND, ERROR_NO_DATA, ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED, GENERIC_READ,
@@ -19,8 +19,8 @@ use windows::Win32::Foundation::{
 };
 use windows::Win32::Security::{RevertToSelf, SECURITY_ATTRIBUTES, TOKEN_QUERY};
 use windows::Win32::Storage::FileSystem::{
-    CreateFileW, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAGS_AND_ATTRIBUTES, FILE_SHARE_MODE,
-    FlushFileBuffers, OPEN_EXISTING, PIPE_ACCESS_DUPLEX, ReadFile, WriteFile,
+    CreateFileW, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_SHARE_MODE, FlushFileBuffers, OPEN_EXISTING,
+    PIPE_ACCESS_DUPLEX, ReadFile, SECURITY_IDENTIFICATION, SECURITY_SQOS_PRESENT, WriteFile,
 };
 use windows::Win32::System::Pipes::{
     ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, GetNamedPipeServerProcessId,
@@ -358,7 +358,8 @@ fn connect(name: &[u16], busy: Duration) -> Result<Pipe, SendOutcome> {
                 FILE_SHARE_MODE(0),
                 None,
                 OPEN_EXISTING,
-                FILE_FLAGS_AND_ATTRIBUTES(0),
+                // Whoever has the pipe may learn who this is, not act as them.
+                SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION,
                 None,
             )
         };
@@ -383,6 +384,12 @@ fn connect(name: &[u16], busy: Duration) -> Result<Pipe, SendOutcome> {
             }
         }
     };
+    // Pipe names are the whole computer's: another account can take this one first.
+    let owner = owner_sid(*pipe.0);
+    if !owner_allowed(current_user_sid().as_deref(), owner.as_deref()) {
+        log::warn!("resident pipe belongs to {owner:?}, not to this user; not using it");
+        return Err(SendOutcome::Failed);
+    }
     let mode = PIPE_READMODE_MESSAGE;
     // Logged, not returned: the exchange is still tried, as before.
     // SAFETY: pipe.0 is a valid pipe HANDLE; mode is valid for the call.
@@ -392,6 +399,14 @@ fn connect(name: &[u16], busy: Duration) -> Result<Pipe, SendOutcome> {
     }
 
     Ok(pipe)
+}
+
+/// Whether a pipe owned by `owner` is one to talk to for the user `own`: their own, or the
+/// administrators' group's, which owns what an elevated Arke of theirs makes. Nobody but an
+/// administrator can make one in another's name.
+fn owner_allowed(own: Option<&str>, owner: Option<&str>) -> bool {
+    const ADMINISTRATORS: &str = "S-1-5-32-544";
+    owner.is_some() && (owner == own || owner == Some(ADMINISTRATORS))
 }
 
 /// The process at the other end of a connected client pipe.
@@ -635,6 +650,17 @@ mod tests {
             new_window: false,
             from_handler: false,
         })
+    }
+
+    #[test]
+    fn only_this_users_pipe_is_talked_to() {
+        let own = Some("S-1-5-21-1-2-3-1001");
+        assert!(owner_allowed(own, own));
+        assert!(owner_allowed(own, Some("S-1-5-32-544")));
+        assert!(!owner_allowed(own, Some("S-1-5-21-1-2-3-1002")));
+        assert!(!owner_allowed(own, Some("S-1-5-20")));
+        assert!(!owner_allowed(own, None));
+        assert!(!owner_allowed(None, None));
     }
 
     #[test]
