@@ -150,6 +150,45 @@ pub(crate) fn icon_file(dir: &Path, spec_file: &str, expand: impl Fn(&str) -> St
     }
 }
 
+/// The computer (or device) a path that starts with two slashes names, lowercase; `None` for one on
+/// a drive letter and for a relative one. Told from the text alone: nothing is asked of the disk or
+/// the network.
+fn other_computer(path: &Path) -> Option<String> {
+    let text = path.to_string_lossy().replace('/', "\\").to_lowercase();
+    // The NT form of a path, which Windows takes too.
+    if let Some(rest) = text.strip_prefix(r"\??\") {
+        return Some(rest.to_owned());
+    }
+    let rest = text.strip_prefix(r"\\")?;
+    if let Some(long) = rest.strip_prefix(r"?\") {
+        let mut chars = long.chars();
+        if chars.next().is_some_and(|c| c.is_ascii_alphabetic()) && chars.next() == Some(':') {
+            return None;
+        }
+        let Some(share) = long.strip_prefix(r"unc\") else {
+            return Some(rest.to_owned());
+        };
+        return share.split('\\').next().map(str::to_owned);
+    }
+    rest.split('\\').next().map(str::to_owned)
+}
+
+/// Whether reading `file`, which a file in the folder `dir` names, would connect to a computer the
+/// user didn't open. Windows signs in to a server as soon as a path on it is read, so an icon at
+/// `\\server\x.ico` would send that server the user's name and password hash just for showing the
+/// folder. A folder on a share may name files on its own server.
+pub(crate) fn leads_elsewhere(dir: &Path, file: &Path) -> bool {
+    other_computer(file).is_some_and(|there| other_computer(dir) != Some(there))
+}
+
+/// Whether the `@file,-id` of a `desktop.ini`, variables expanded, names a file in a plain local
+/// place: no path to another computer (as in [`leads_elsewhere`]) and no package (`@{...}`), which
+/// can hold such a path too.
+fn is_local_reference(expanded: &str) -> bool {
+    let text = expanded.replace('/', "\\");
+    !text.contains(r"\\") && !text.contains(['{', '?'])
+}
+
 /// Whether `file` and `index` are an icon Windows itself gives the folders it makes (Documents,
 /// Downloads, Music...: a resource id, negative, in a library under the Windows folder `windows`).
 /// Those keep Arke's own icons; an icon the user picked, even from a Windows library (a positive
@@ -367,6 +406,10 @@ fn name_in(ini: &str) -> Option<String> {
 /// other value is the name itself.
 #[cfg(windows)]
 fn resolve(value: &str) -> String {
+    if value.starts_with('@') && !is_local_reference(&crate::platform::sys::expand_variables(value))
+    {
+        return String::new();
+    }
     crate::platform::sys::resolve_indirect_string(value)
 }
 
@@ -382,6 +425,54 @@ fn resolve(value: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What a file names is read only where the user already is.
+    #[test]
+    fn files_on_other_computers_are_told_from_their_paths() {
+        let local = Path::new(r"D:\Downloads");
+        for file in [
+            r"\\evil\s\x.ico",
+            "//evil/s/x.ico",
+            r"\/evil\s\x.ico",
+            r"\\evil@80\s\x.ico",
+            r"\\?\UNC\evil\s\x.ico",
+            r"\??\UNC\evil\s\x.ico",
+            r"\\?\GLOBALROOT\Device\Mup\evil\s\x.ico",
+            r"\\.\UNC\evil\s\x.ico",
+        ] {
+            assert!(leads_elsewhere(local, Path::new(file)), "{file}");
+            assert!(
+                leads_elsewhere(Path::new(r"\\nas\media"), Path::new(file)),
+                "{file}"
+            );
+        }
+        for file in [r"D:\Downloads\x.ico", r"\\?\C:\x.ico", r"C:\x.dll"] {
+            assert!(!leads_elsewhere(local, Path::new(file)), "{file}");
+        }
+        let share = Path::new(r"\\NAS\media\films");
+        assert!(!leads_elsewhere(share, Path::new(r"\\nas\media\x.ico")));
+        assert!(!leads_elsewhere(
+            share,
+            Path::new(r"\\?\UNC\nas\other\x.ico")
+        ));
+    }
+
+    #[test]
+    fn names_are_read_from_local_files_only() {
+        assert!(is_local_reference(
+            r"@C:\Windows\system32\shell32.dll,-21798"
+        ));
+        assert!(is_local_reference("@shell32.dll,-21798"));
+        for text in [
+            r"@\\evil\s\x.dll,-1",
+            "@//evil/s/x.dll,-1",
+            r#"@"\\evil\s\x.dll",-1"#,
+            r"@{\\evil\s\x.pri?ms-resource://a/b}",
+            r"@\??\UNC\evil\s\x.dll,-1",
+        ] {
+            assert!(!is_local_reference(text), "{text}");
+        }
+    }
 
     #[test]
     fn the_name_is_read_from_the_shell_class_info_section() {

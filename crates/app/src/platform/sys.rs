@@ -70,6 +70,8 @@ pub(crate) use super::windows::text::{
     decode as decode_code_page, encode as encode_code_page,
     resolve_indirect as resolve_indirect_string,
 };
+#[cfg(windows)]
+pub(crate) use arke_platform::windows::shell_new::expand as expand_variables;
 
 // The encoding of the system's language, for bytes that say none (`None`: UTF-8, or not known)
 #[cfg(not(windows))]

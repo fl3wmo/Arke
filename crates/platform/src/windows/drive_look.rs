@@ -78,7 +78,17 @@ pub fn own_icon(root: &Path, read_drive: bool) -> Option<(PathBuf, i32)> {
         return None;
     }
     let (file, index) = shell_icon_location(c)?;
-    (!is_windows_own(&file)).then_some((file, index))
+    // `autorun.inf` comes with the drive: an icon it puts on a server would be read by signing in
+    // there, just for showing the drive.
+    (!is_windows_own(&file) && is_on_a_drive(&file)).then_some((file, index))
+}
+
+/// Whether `file` is a full path on a drive letter, not on a server.
+fn is_on_a_drive(file: &Path) -> bool {
+    use std::path::{Component, Prefix};
+    file.is_absolute()
+        && matches!(file.components().next(), Some(Component::Prefix(p))
+            if matches!(p.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_)))
 }
 
 /// Where the shell takes the icon of drive `c` from.
@@ -134,6 +144,19 @@ mod tests {
         ));
         assert_eq!(look(Path::new(r"\\nas\media")), DriveLook::Fixed);
         assert_eq!(own_icon(Path::new(r"\\nas\media"), true), None);
+    }
+
+    #[test]
+    fn a_drives_icon_is_not_taken_from_a_server() {
+        assert!(is_on_a_drive(Path::new(r"E:\backup.ico")));
+        for file in [
+            r"\\evil\s\x.ico",
+            "//evil/s/x.ico",
+            r"\\?\UNC\evil\s\x.ico",
+            "x.ico",
+        ] {
+            assert!(!is_on_a_drive(Path::new(file)), "{file}");
+        }
     }
 
     /// Windows' own icons aren't a drive's own, wherever they are read from.

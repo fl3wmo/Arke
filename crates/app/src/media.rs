@@ -1107,16 +1107,16 @@ fn folder_look(
             return known.map(FolderLook::Known);
         }
     }
-    shell
-        .icon_resource(&file, spec.index, px)
+    let read = |file: &Path| {
+        (!crate::localized::leads_elsewhere(dir, file))
+            .then(|| shell.icon_resource(file, spec.index, px))
+            .flatten()
+    };
+    read(&file)
         .or_else(|| {
             // Some tools write the file as `@name.ico`.
             let bare = spec.file.strip_prefix('@')?;
-            shell.icon_resource(
-                &crate::localized::icon_file(dir, bare, expand),
-                spec.index,
-                px,
-            )
+            read(&crate::localized::icon_file(dir, bare, expand))
         })
         .map(FolderLook::Icon)
 }
@@ -1144,7 +1144,9 @@ fn url_look(
     let spec = arke_core::url_shortcut::icon_of(&bytes, &|b| shell.decode_ansi(b))?;
     let dir = path.parent()?;
     let file = crate::localized::icon_file(dir, &spec.file, |text| shell.expand_env(text));
-    let icon = shell.icon_resource(&file, spec.index, px);
+    let icon = (!crate::localized::leads_elsewhere(dir, &file))
+        .then(|| shell.icon_resource(&file, spec.index, px))
+        .flatten();
     if icon.is_none() && URL_ICONS_LOGGED.first("unusable") {
         log::info!(
             "{}: IconFile {} (index {}) can't be used, the type's default icon is shown instead",

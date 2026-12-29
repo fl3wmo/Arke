@@ -205,6 +205,12 @@ impl SvgRenderer {
                 select_font: font_resolver,
                 select_fallback: fallback_selection,
             },
+            // Arke: an SVG shows only the pictures inside it. The default reads any path an
+            // `<image>` names, and one on a server signs the user in there.
+            image_href_resolver: usvg::ImageHrefResolver {
+                resolve_data: usvg::ImageHrefResolver::default_data_resolver(),
+                resolve_string: Box::new(|_, _| None),
+            },
             ..Default::default()
         };
         Self {

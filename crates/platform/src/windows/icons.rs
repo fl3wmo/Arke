@@ -71,8 +71,32 @@ pub fn is_fixed_disk(path: &Path) -> bool {
     drive_type_of(path) == Some(DRIVE_FIXED)
 }
 
-/// System icon for a file as straight-alpha RGBA. `None` means use the theme icon.
+/// Largest shortcut looked through; they are a few kilobytes.
+const LINK_MAX: u64 = 1024 * 1024;
+
+/// Whether `path` is a shortcut whose icon the shell might read from a server (or one that can't be
+/// read to tell).
+fn is_link_to_server(path: &Path) -> bool {
+    use std::io::Read as _;
+    if !path
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("lnk"))
+    {
+        return false;
+    }
+    let mut bytes = Vec::new();
+    let read = std::fs::File::open(path)
+        .and_then(|file| file.take(LINK_MAX + 1).read_to_end(&mut bytes))
+        .is_ok();
+    !read || bytes.len() as u64 > LINK_MAX || crate::shell_link::leads_to_server(&bytes)
+}
+
+/// System icon for a file as straight-alpha RGBA. `None` means use the theme icon, also for a
+/// shortcut that leads to a server ([`crate::shell_link`]).
 pub fn file_icon(path: &Path, size: u32) -> Option<Thumbnail> {
+    if is_link_to_server(path) {
+        return None;
+    }
     let _com = Com::init().ok()?;
     let w = wide(path.as_os_str());
     // SAFETY: COM is initialized on this thread; w is NUL-terminated and outlives the call.
