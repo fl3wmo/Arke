@@ -59,9 +59,7 @@ impl Start {
 /// thread.
 pub fn run(program: &Path, args: &OsStr, dir: &Path) -> Result<(), PlatformError> {
     debug_assert!(!arke_core::fs::is_ui_thread());
-    let path = std::env::var_os("PATH").unwrap_or_default();
-    let endings = std::env::var("PATHEXT").unwrap_or_else(|_| ENDINGS.to_owned());
-    let found = crate::terminal::alias(program).or_else(|| on_path(program, &path, &endings));
+    let found = find(program);
     let system =
         std::env::var_os("SystemRoot").map_or_else(|| PathBuf::from(r"C:\Windows"), PathBuf::from);
     let start = start(program, found, args, &system.join("System32"));
@@ -72,8 +70,17 @@ pub fn run(program: &Path, args: &OsStr, dir: &Path) -> Result<(), PlatformError
     super::program_drop::start(&start.file, &start.args, dir, true)
 }
 
+/// The file `PATH` has for `program`, when that is a name alone (or Windows Terminal's alias).
+/// Looked up here because Windows looks in the folder a program is started in first, where anybody
+/// may have put one of that name. Reads the disk: background thread.
+pub fn find(program: &Path) -> Option<PathBuf> {
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let endings = std::env::var("PATHEXT").unwrap_or_else(|_| ENDINGS.to_owned());
+    crate::terminal::alias(program).or_else(|| on_path(program, &path, &endings))
+}
+
 /// Whether `program` is a name alone, to be looked up.
-fn is_name(program: &Path) -> bool {
+pub fn is_name(program: &Path) -> bool {
     let mut parts = program.components();
     matches!(parts.next(), Some(std::path::Component::Normal(_))) && parts.next().is_none()
 }
@@ -99,8 +106,22 @@ fn on_path(program: &Path, path: &OsStr, endings: &str) -> Option<PathBuf> {
             names
                 .iter()
                 .map(|name| folder.join(name))
-                .find(|file| file.is_file())
+                .find(|file| file.is_file() || is_app_alias(file))
         })
+}
+
+/// Whether `file` is an app execution alias (`WindowsApps\python.exe`): a reparse point of a kind
+/// that can't be followed, so [`Path::is_file`] says no.
+fn is_app_alias(file: &Path) -> bool {
+    use std::os::windows::fs::MetadataExt as _;
+    const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+    file.symlink_metadata().is_ok_and(|meta| {
+        let attributes = meta.file_attributes();
+        attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0
+            && attributes & FILE_ATTRIBUTE_DIRECTORY == 0
+            && !meta.is_symlink()
+    })
 }
 
 /// How to start `program`, which is `found` on `PATH` if it was a name alone.

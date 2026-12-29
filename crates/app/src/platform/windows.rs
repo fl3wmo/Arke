@@ -2632,7 +2632,8 @@ impl Shell for WinShell {
         let (program, args) = split_command(command_line);
         // Start PowerShell and cmd through Windows Terminal: launched by a signed host, they avoid
         // antivirus rules that block unknown programs from starting a shell. Else run directly.
-        if let Some(wt_args) = through_terminal(program, args, dir)
+        let shell_path = run_command::find(Path::new(program));
+        if let Some(wt_args) = through_terminal(program, shell_path.as_deref(), args, dir)
             && start_terminal(&wt_args, Some(dir)).is_ok()
         {
             return Ok(());
@@ -2647,7 +2648,14 @@ impl Shell for WinShell {
         if terminal && start_terminal(&args, Some(dir)).is_ok() {
             return Ok(());
         }
-        shell_execute(program, &args, dir)
+        // By its full path when it is on `PATH`: by name, Windows would look in this folder first,
+        // and a downloaded one can hold a `git.exe` of its own. A name `PATH` doesn't have
+        // (an "App Paths" entry) isn't started in this folder for the same reason.
+        let name = Path::new(program);
+        if let Some(found) = run_command::find(name) {
+            return shell_execute(&found.to_string_lossy(), &args, Some(dir));
+        }
+        shell_execute(program, &args, (!run_command::is_name(name)).then_some(dir))
     }
 
     fn run_program(&self, program: &Path, args: &std::ffi::OsStr) -> Result<(), ShellError> {
@@ -4057,10 +4065,12 @@ fn set_default_app_dialog(
 }
 
 /// Starts `program` in `dir` via ShellExecuteEx, which resolves PATH and app execution aliases.
-fn shell_execute(program: &str, args: &str, dir: &Path) -> Result<(), ShellError> {
+/// Without a `dir`, in Windows' own folder.
+fn shell_execute(program: &str, args: &str, dir: Option<&Path>) -> Result<(), ShellError> {
     let file = wide(program);
     let params = wide(args);
-    let directory = wide(dir.as_os_str());
+    let windows = std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into());
+    let directory = wide(dir.map_or(windows.as_os_str(), Path::as_os_str));
     let mut info = SHELLEXECUTEINFOW {
         cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
         // No Windows error dialog for a missing program; Arke reports it itself.
@@ -4076,14 +4086,22 @@ fn shell_execute(program: &str, args: &str, dir: &Path) -> Result<(), ShellError
 }
 
 /// For PowerShell or cmd, builds Windows Terminal arguments (`-d "dir" powershell ...`); `None`
-/// otherwise. A `;` in the dir and args is one of theirs ([`arke_platform::terminal`]).
-fn through_terminal(program: &str, args: &str, dir: &Path) -> Option<String> {
+/// otherwise. A `;` in the dir and args is one of theirs ([`arke_platform::terminal`]). The shell is
+/// named by its `path` when known, so that one lying in `dir` isn't started instead.
+fn through_terminal(program: &str, path: Option<&Path>, args: &str, dir: &Path) -> Option<String> {
     let lower = program.to_ascii_lowercase();
     let name = lower.strip_suffix(".exe").unwrap_or(&lower);
     if !matches!(name, "powershell" | "pwsh" | "cmd") {
         return None;
     }
-    let mut out = format!("{} {name}", terminal_folder(dir));
+    let shell = path.map_or_else(
+        || name.to_owned(),
+        |path| {
+            let path = arke_platform::terminal::escaped(&path.to_string_lossy());
+            format!("\"{path}\"")
+        },
+    );
+    let mut out = format!("{} {shell}", terminal_folder(dir));
     if !args.is_empty() {
         out.push(' ');
         out.push_str(&arke_platform::terminal::escaped(args));
@@ -4160,24 +4178,35 @@ mod command_tests {
     fn shells_go_through_windows_terminal() {
         let dir = std::path::Path::new(r"C:\work;dir");
         assert_eq!(
-            through_terminal("powershell", "", dir).as_deref(),
+            through_terminal("powershell", None, "", dir).as_deref(),
             Some(r#"-d "C:\work\;dir" powershell"#)
         );
         assert_eq!(
-            through_terminal("CMD.exe", "/k echo hi; ver", dir).as_deref(),
+            through_terminal("CMD.exe", None, "/k echo hi; ver", dir).as_deref(),
             Some(r#"-d "C:\work\;dir" cmd /k echo hi\; ver"#)
         );
         assert_eq!(
-            through_terminal("pwsh", "-NoExit", dir).as_deref(),
+            through_terminal("pwsh", None, "-NoExit", dir).as_deref(),
             Some(r#"-d "C:\work\;dir" pwsh -NoExit"#)
         );
         assert_eq!(
-            through_terminal("cmd", "", std::path::Path::new(r"C:\")).as_deref(),
+            through_terminal("cmd", None, "", std::path::Path::new(r"C:\")).as_deref(),
             Some(r#"-d "C:\\" cmd"#),
             "a drive's root keeps its closing quote"
         );
-        assert_eq!(through_terminal("code", ".", dir), None);
-        assert_eq!(through_terminal("bash", "", dir), None);
+        assert_eq!(
+            through_terminal(
+                "cmd",
+                Some(std::path::Path::new(r"C:\Windows\System32\cmd.exe")),
+                "/k ver",
+                dir
+            )
+            .as_deref(),
+            Some(r#"-d "C:\work\;dir" "C:\Windows\System32\cmd.exe" /k ver"#),
+            "not one lying in the folder"
+        );
+        assert_eq!(through_terminal("code", None, ".", dir), None);
+        assert_eq!(through_terminal("bash", None, "", dir), None);
     }
 
     #[test]
