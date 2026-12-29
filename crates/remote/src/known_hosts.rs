@@ -21,9 +21,10 @@ use crate::error::HostKey;
 pub enum Verdict {
     /// This exact key is trusted for the host.
     Trusted,
-    /// The host has no key of this type yet.
+    /// The host has no key yet.
     Unknown,
-    /// The host has another key of the same type: refuse.
+    /// The host has another key, of this type or of another: refuse. Known types are asked for
+    /// first ([`algorithms`]), so a server that still has its old key shows that one.
     Changed,
 }
 
@@ -40,15 +41,24 @@ pub fn host_pattern(host: &str, port: u16) -> String {
 pub fn check(text: &str, pattern: &str, algorithm: &str, key: &str) -> Verdict {
     let mut verdict = Verdict::Unknown;
     for (hosts, algo, data) in text.lines().filter_map(parse_line) {
-        if algo != algorithm || !hosts.split(',').any(|h| h.eq_ignore_ascii_case(pattern)) {
+        if !hosts.split(',').any(|h| h.eq_ignore_ascii_case(pattern)) {
             continue;
         }
-        if data == key {
+        if algo == algorithm && data == key {
             return Verdict::Trusted;
         }
         verdict = Verdict::Changed;
     }
     verdict
+}
+
+/// The types of the keys known for `pattern`, as known_hosts writes them.
+pub fn algorithms(text: &str, pattern: &str) -> Vec<String> {
+    text.lines()
+        .filter_map(parse_line)
+        .filter(|(hosts, ..)| hosts.split(',').any(|h| h.eq_ignore_ascii_case(pattern)))
+        .map(|(_, algo, _)| algo.to_owned())
+        .collect()
 }
 
 /// `text` with the host's keys of this type replaced by `key`.
@@ -101,6 +111,11 @@ impl KnownHosts {
             Some(path) => std::fs::read_to_string(path).unwrap_or_default(),
             None => self.memory.lock().clone(),
         }
+    }
+
+    /// The types of the keys known for the host written as `pattern`.
+    pub fn algorithms(&self, pattern: &str) -> Vec<String> {
+        algorithms(&self.read(), pattern)
     }
 
     /// Looks up a key.
@@ -177,9 +192,12 @@ other ecdsa-sha2-nistp256 KEY3
         );
         assert_eq!(
             check(text, "other", "ssh-ed25519", "KEY4"),
-            Verdict::Unknown,
-            "a key of another type is not a change"
+            Verdict::Changed,
+            "a key of a type not known for a host that has one is suspicious"
         );
+        assert_eq!(check(text, "new", "ssh-ed25519", "KEY4"), Verdict::Unknown);
+        assert_eq!(algorithms(text, "OTHER"), ["ecdsa-sha2-nistp256"]);
+        assert!(algorithms(text, "new").is_empty());
     }
 
     #[test]

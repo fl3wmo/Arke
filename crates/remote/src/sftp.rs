@@ -69,12 +69,22 @@ pub(crate) fn host_key(pattern: &str, key: &PublicKey) -> HostKey {
 const SHA1_RSA: Algorithm = Algorithm::Rsa { hash: None };
 
 /// What to offer the server: as russh has it, with the SHA-1 signature (its last choice) only
-/// where the user allowed that.
-fn offered(allow_sha1: bool) -> russh::Preferred {
+/// where the user allowed that. The types of the keys `known` for the host come first, as OpenSSH
+/// does, so that a server with several shows the one that can be checked.
+fn offered(allow_sha1: bool, known: &[String]) -> russh::Preferred {
     let mut offered = russh::Preferred::DEFAULT;
     if !allow_sha1 {
         offered.key.to_mut().retain(|key| *key != SHA1_RSA);
     }
+    // known_hosts has one name for RSA, whatever it signs with.
+    let is_known = |key: &Algorithm| {
+        let name = match key {
+            Algorithm::Rsa { .. } => "ssh-rsa",
+            other => other.as_str(),
+        };
+        known.iter().any(|known| known == name)
+    };
+    offered.key.to_mut().sort_by_key(|key| !is_known(key));
     offered
 }
 
@@ -177,16 +187,18 @@ pub(crate) async fn connect(
     .await?;
     let _ = stream.set_nodelay(true);
     let refused = Arc::new(Mutex::new(None));
+    let pattern = host_pattern(&url.host, url.port);
+    let known_types = known.algorithms(&pattern);
     let handler = Client {
         known,
-        pattern: host_pattern(&url.host, url.port),
+        pattern,
         refused: Arc::clone(&refused),
     };
     let config = Arc::new(client::Config {
         inactivity_timeout: None,
         keepalive_interval: Some(Duration::from_secs(30)),
         keepalive_max: 3,
-        preferred: offered(auth.allow_sha1),
+        preferred: offered(auth.allow_sha1, &known_types),
         ..client::Config::default()
     });
     timed(HANDSHAKE_TIMEOUT, async {
